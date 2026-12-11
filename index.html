@@ -1,0 +1,935 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="全球氣象3D" />
+  <meta name="theme-color" content="#050b14" />
+  <title>Global Weather 3D｜極渦與全球雲圖</title>
+  <link rel="icon" type="image/png" sizes="512x512" href="./icon.png" />
+  <link rel="apple-touch-icon" sizes="512x512" href="./icon.png" />
+  <link rel="manifest" href="./manifest.json" />
+  <link href="https://unpkg.com/maplibre-gl@5.1.0/dist/maplibre-gl.css" rel="stylesheet" />
+  <script src="https://unpkg.com/maplibre-gl@5.1.0/dist/maplibre-gl.js"></script>
+  <style>
+    :root {
+      --bg: #050b14;
+      --panel: rgba(10, 18, 32, 0.84);
+      --border: rgba(148, 184, 255, 0.22);
+      --text: #e8f1ff;
+      --muted: #93a8c7;
+      --accent: #38bdf8;
+      --warm: #fb923c;
+      --cold: #a78bfa;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      overflow: hidden; background: var(--bg); color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans TC", sans-serif;
+    }
+    #map {
+      position: fixed; inset: 0;
+      background: radial-gradient(circle at 50% 45%, #0f1f38 0%, #050b14 68%, #02050a 100%);
+    }
+    #wind-canvas {
+      position: fixed; inset: 0; width: 100%; height: 100%;
+      pointer-events: none; z-index: 5;
+    }
+
+    /* Top Header */
+    .top-bar {
+      position: fixed;
+      top: calc(env(safe-area-inset-top, 0px) + 10px);
+      left: 10px; right: 10px; z-index: 20;
+      display: flex; justify-content: space-between; align-items: flex-start;
+      gap: 8px; pointer-events: none;
+    }
+    .brand-card {
+      pointer-events: auto;
+      background: var(--panel); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+      border: 1px solid var(--border); border-radius: 14px;
+      padding: 8px 12px; display: flex; flex-direction: column; gap: 3px;
+      max-width: 72%;
+    }
+    .brand-title {
+      font-size: 14px; font-weight: 700; letter-spacing: 0.3px;
+      display: flex; align-items: center; gap: 6px;
+    }
+    .brand-icon {
+      width: 20px; height: 20px; border-radius: 5px; object-fit: cover;
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      flex-shrink: 0;
+    }
+    .badge {
+      font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 99px;
+      background: rgba(56, 189, 248, 0.2); color: var(--accent);
+    }
+    .status-line {
+      font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .top-actions {
+      pointer-events: auto; display: flex; gap: 6px;
+    }
+    .icon-btn {
+      width: 38px; height: 38px; border-radius: 12px;
+      background: var(--panel); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+      border: 1px solid var(--border); color: var(--text);
+      font-size: 16px; display: grid; place-items: center; cursor: pointer;
+    }
+    .icon-btn:active { transform: scale(0.94); }
+
+    /* Quick View Presets */
+    .preset-bar {
+      position: fixed;
+      top: calc(env(safe-area-inset-top, 0px) + 68px);
+      left: 10px; right: 10px; z-index: 20;
+      display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none;
+      padding-bottom: 2px;
+    }
+    .preset-bar::-webkit-scrollbar { display: none; }
+    .chip {
+      flex: 0 0 auto; border: 1px solid var(--border);
+      background: var(--panel); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+      color: var(--text); border-radius: 999px; padding: 6px 11px;
+      font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap;
+      transition: all 0.15s ease;
+    }
+    .chip.active {
+      background: rgba(56, 189, 248, 0.24); border-color: var(--accent); color: #fff;
+    }
+
+    /* Probe Popup Card */
+    .probe-card {
+      position: fixed;
+      bottom: calc(env(safe-area-inset-bottom, 0px) + 158px);
+      left: 10px; right: 10px; z-index: 25;
+      background: rgba(8, 15, 28, 0.92); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+      border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 14px;
+      padding: 10px 12px; display: none; flex-direction: column; gap: 6px;
+      max-width: 420px; margin: 0 auto;
+    }
+    .probe-card.show { display: flex; }
+    .probe-head {
+      display: flex; justify-content: space-between; align-items: center;
+      font-size: 12px; font-weight: 700; color: var(--accent);
+    }
+    .probe-close {
+      background: none; border: none; color: var(--muted); font-size: 16px; cursor: pointer; padding: 0 4px;
+    }
+    .probe-grid {
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px;
+    }
+    .probe-item {
+      background: rgba(255, 255, 255, 0.04); border-radius: 8px; padding: 6px 8px;
+    }
+    .probe-label { font-size: 10px; color: var(--muted); }
+    .probe-val { font-size: 13px; font-weight: 700; margin-top: 2px; }
+
+    /* Bottom Control Dock */
+    .dock {
+      position: fixed;
+      bottom: calc(env(safe-area-inset-bottom, 0px) + 10px);
+      left: 10px; right: 10px; z-index: 20;
+      background: var(--panel); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+      border: 1px solid var(--border); border-radius: 16px;
+      padding: 10px; display: flex; flex-direction: column; gap: 8px;
+      max-width: 560px; margin: 0 auto;
+    }
+    .mode-grid {
+      display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px;
+    }
+    .mode-btn {
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      background: rgba(255, 255, 255, 0.04);
+      color: var(--muted); border-radius: 10px;
+      padding: 7px 4px; font-size: 11px; font-weight: 600;
+      cursor: pointer; text-align: center; line-height: 1.25;
+      transition: all 0.15s ease;
+    }
+    .mode-btn.active {
+      background: rgba(56, 189, 248, 0.22);
+      border-color: var(--accent); color: #fff;
+    }
+    .toggle-row {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 6px; overflow-x: auto; scrollbar-width: none;
+    }
+    .toggle-row::-webkit-scrollbar { display: none; }
+    .mini-toggle {
+      flex: 0 0 auto; font-size: 11px; padding: 5px 9px; border-radius: 8px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: rgba(255, 255, 255, 0.04); color: var(--muted); cursor: pointer;
+    }
+    .mini-toggle.on {
+      background: rgba(251, 146, 60, 0.22); border-color: var(--warm); color: #fff;
+    }
+    .legend {
+      display: flex; align-items: center; gap: 8px; font-size: 10px; color: var(--muted);
+    }
+    .legend-bar {
+      flex: 1; height: 7px; border-radius: 99px;
+    }
+
+    /* Loading Overlay */
+    .loader {
+      position: fixed; inset: 0; z-index: 40;
+      background: rgba(5, 11, 20, 0.65); backdrop-filter: blur(4px);
+      display: none; place-items: center;
+    }
+    .loader.show { display: grid; }
+    .loader-box {
+      background: var(--panel); border: 1px solid var(--border);
+      padding: 14px 20px; border-radius: 14px; font-size: 13px; font-weight: 600;
+      display: flex; align-items: center; gap: 10px;
+    }
+    .spinner {
+      width: 18px; height: 18px; border-radius: 50%;
+      border: 2.5px solid rgba(56, 189, 248, 0.25);
+      border-top-color: var(--accent);
+      animation: spin 0.8s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .maplibregl-ctrl-attrib { font-size: 9px !important; opacity: 0.55; }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+  <canvas id="wind-canvas"></canvas>
+
+  <!-- Top Bar -->
+  <div class="top-bar">
+    <div class="brand-card">
+      <div class="brand-title">
+        <img src="./icon.png" class="brand-icon" alt="Global Weather 3D" onerror="this.style.display='none'" />
+        Global Weather 3D <span class="badge">v1.1</span>
+      </div>
+      <div class="status-line" id="status-text">初始化全球氣象模型...</div>
+    </div>
+    <div class="top-actions">
+      <button class="icon-btn" id="btn-basemap" title="切換衛星/暗色底圖">🛰️</button>
+      <button class="icon-btn" id="btn-refresh" title="重新抓取即時氣象">🔄</button>
+    </div>
+  </div>
+
+  <!-- Camera Presets -->
+  <div class="preset-bar">
+    <button class="chip active" data-preset="tw-warm">🔥 台灣東南暖氣團</button>
+    <button class="chip" data-preset="arctic">❄️ 北極渦流</button>
+    <button class="chip" data-preset="elnino">🌊 太平洋聖嬰全景</button>
+    <button class="chip" data-preset="east-asia">🇹🇼 東亞冷暖交鋒</button>
+  </div>
+
+  <!-- Tap Probe Card -->
+  <div class="probe-card" id="probe-card">
+    <div class="probe-head">
+      <span id="probe-title">📍 探測點</span>
+      <button class="probe-close" id="probe-close">✕</button>
+    </div>
+    <div class="probe-grid" id="probe-grid"></div>
+  </div>
+
+  <!-- Bottom Control Dock -->
+  <div class="dock">
+    <div class="mode-grid">
+      <button class="mode-btn active" data-mode="warm850">🔥 850hPa<br>冷暖氣團</button>
+      <button class="mode-btn" data-mode="vortex250">🌀 250hPa<br>北極渦流</button>
+      <button class="mode-btn" data-mode="clouds">☁️ 即時<br>全球雲圖</button>
+      <button class="mode-btn" data-mode="surface">🌡️ 地面<br>風溫場</button>
+    </div>
+
+    <div class="toggle-row">
+      <button class="mini-toggle on" id="toggle-wind">💨 風場流線</button>
+      <button class="mini-toggle on" id="toggle-sst">🌊 聖嬰海溫 SST</button>
+      <button class="mini-toggle" id="toggle-nasa-cloud">🛰️ NASA 實景雲圖</button>
+      <button class="mini-toggle on" id="toggle-markers">📍 熱區標記</button>
+    </div>
+
+    <div class="legend">
+      <span id="legend-min">-30°C</span>
+      <div class="legend-bar" id="legend-bar"></div>
+      <span id="legend-max">+26°C</span>
+    </div>
+  </div>
+
+  <!-- Loader -->
+  <div class="loader show" id="loader">
+    <div class="loader-box">
+      <div class="spinner"></div>
+      <span id="loader-text">正在下載全球高低空氣象網格...</span>
+    </div>
+  </div>
+
+  <script>
+    // =========================================================
+    // 1. Constants & Global Grid Config
+    // =========================================================
+    const CACHE_KEY = 'gw3d_grid_v1_1';
+    const CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
+    const DEG2RAD = Math.PI / 180;
+
+    // 12 lat x 15 lon = 180 global sample points (fast & avoids API rate limits)
+    const LATS = [-75, -60, -45, -30, -15, 0, 15, 30, 45, 60, 75, 86];
+    const LONS = [-180, -156, -132, -108, -84, -60, -36, -12, 12, 36, 60, 84, 108, 132, 156];
+    const LON_STEP = 24;
+
+    let weatherGrid = null;
+    let currentMode = 'warm850'; // warm850 | vortex250 | clouds | surface
+    let useSatelliteBase = false;
+    let showWind = true;
+    let showSST = true;
+    let showNasaCloud = false;
+    let showMarkers = true;
+
+    const PRESETS = {
+      'tw-warm':   { center: [128, 20],  zoom: 2.9, pitch: 15, bearing: 0, mode: 'warm850',   sst: true },
+      'arctic':    { center: [120, 84],  zoom: 1.5, pitch: 0,  bearing: 0, mode: 'vortex250', sst: false },
+      'elnino':    { center: [-155, 3],  zoom: 1.4, pitch: 0,  bearing: 0, mode: 'warm850',   sst: true },
+      'east-asia': { center: [121, 30],  zoom: 2.6, pitch: 10, bearing: 0, mode: 'clouds',    sst: false }
+    };
+
+    function getGibsDate(daysAgo) {
+      const d = new Date(Date.now() - daysAgo * 86400 * 1000);
+      return d.toISOString().slice(0, 10);
+    }
+
+    const GIBS_SST_DATE = getGibsDate(3);   // GHRSST L4 MUR typically lags 2-3 days
+    const GIBS_CLOUD_DATE = getGibsDate(1); // VIIRS TrueColor typically lags ~1 day
+
+    // =========================================================
+    // 2. Initialize MapLibre GL JS v5 (3D Globe)
+    // =========================================================
+    const map = new maplibregl.Map({
+      container: 'map',
+      center: [128, 20],
+      zoom: 2.6,
+      minZoom: 0.8,
+      maxZoom: 10,
+      antialias: true,
+      style: {
+        version: 8,
+        sources: {
+          'esri-dark': {
+            type: 'raster',
+            tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}'],
+            tileSize: 256,
+            attribution: 'Esri'
+          },
+          'esri-sat': {
+            type: 'raster',
+            tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'],
+            tileSize: 256,
+            attribution: 'Esri Imagery'
+          },
+          'esri-labels': {
+            type: 'raster',
+            tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}'],
+            tileSize: 256
+          },
+          'nasa-sst': {
+            type: 'raster',
+            tiles: [`https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/GHRSST_L4_MUR_Sea_Surface_Temperature/default/${GIBS_SST_DATE}/GoogleMapsCompatible_Level7/{z}/{y}/{x}.png`],
+            tileSize: 256,
+            maxzoom: 7,
+            attribution: 'NASA GIBS GHRSST'
+          },
+          'nasa-cloud': {
+            type: 'raster',
+            tiles: [`https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/VIIRS_SNPP_CorrectedReflectance_TrueColor/default/${GIBS_CLOUD_DATE}/GoogleMapsCompatible_Level9/{z}/{y}/{x}.jpg`],
+            tileSize: 256,
+            maxzoom: 9,
+            attribution: 'NASA VIIRS'
+          }
+        },
+        layers: [
+          { id: 'base-dark', type: 'raster', source: 'esri-dark', layout: { visibility: 'visible' } },
+          { id: 'base-sat',  type: 'raster', source: 'esri-sat',  layout: { visibility: 'none' } },
+          { id: 'layer-nasa-sst', type: 'raster', source: 'nasa-sst',
+            layout: { visibility: 'visible' },
+            paint: { 'raster-opacity': 0.55 }
+          },
+          { id: 'layer-nasa-cloud', type: 'raster', source: 'nasa-cloud',
+            layout: { visibility: 'none' },
+            paint: { 'raster-opacity': 0.65 }
+          },
+          { id: 'base-labels', type: 'raster', source: 'esri-labels',
+            paint: { 'raster-opacity': 0.75 }
+          }
+        ]
+      }
+    });
+
+    map.on('style.load', () => {
+      map.setProjection({ type: 'globe' });
+
+      map.addSource('weather-field', {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] }
+      });
+
+      map.addLayer({
+        id: 'weather-field-layer',
+        type: 'fill',
+        source: 'weather-field',
+        paint: {
+          'fill-color': ['get', 'color'],
+          'fill-opacity': ['get', 'opacity'],
+          'fill-antialias': false
+        }
+      }, 'base-labels');
+
+      map.addSource('key-markers', {
+        type: 'geojson',
+        data: {
+          type: 'FeatureCollection',
+          features: [
+            { type: 'Feature', geometry: { type: 'Point', coordinates: [120.98, 23.97] }, properties: { name: '台灣', color: '#38bdf8' } },
+            { type: 'Feature', geometry: { type: 'Point', coordinates: [129.0, 18.5] },  properties: { name: '東南海域暖氣區', color: '#fb923c' } },
+            { type: 'Feature', geometry: { type: 'Point', coordinates: [0, 89.0] },      properties: { name: '北極點', color: '#a78bfa' } },
+            { type: 'Feature', geometry: { type: 'Point', coordinates: [-145, 0] },      properties: { name: 'Niño 3.4 聖嬰區', color: '#f43f5e' } }
+          ]
+        }
+      });
+
+      map.addLayer({
+        id: 'key-markers-circle',
+        type: 'circle',
+        source: 'key-markers',
+        paint: {
+          'circle-radius': 5,
+          'circle-color': ['get', 'color'],
+          'circle-stroke-width': 2,
+          'circle-stroke-color': '#ffffff'
+        }
+      });
+
+      initWeatherData();
+    });
+
+    // =========================================================
+    // 3. Fetch Global Atmosphere Data from Open-Meteo
+    // =========================================================
+    async function fetchBatch(points) {
+      const lats = points.map(p => p.lat).join(',');
+      const lons = points.map(p => p.lon).join(',');
+      const vars = [
+        'temperature_2m', 'cloud_cover', 'wind_speed_10m', 'wind_direction_10m',
+        'temperature_850hPa', 'wind_speed_850hPa', 'wind_direction_850hPa',
+        'temperature_500hPa', 'wind_speed_250hPa', 'wind_direction_250hPa'
+      ].join(',');
+
+      const url = `https://api.open-meteo.com/v1/forecast?latitude=${lats}&longitude=${lons}&hourly=${vars}&forecast_hours=1&wind_speed_unit=kmh&timezone=GMT`;
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`API HTTP ${res.status}`);
+      return res.json();
+    }
+
+    function windToUV(speedKmh, dirDeg) {
+      const rad = (dirDeg || 0) * DEG2RAD;
+      const spd = speedKmh || 0;
+      return {
+        u: -spd * Math.sin(rad),
+        v: -spd * Math.cos(rad)
+      };
+    }
+
+    async function initWeatherData(forceRefresh = false) {
+      const loader = document.getElementById('loader');
+      const statusEl = document.getElementById('status-text');
+
+      if (!forceRefresh) {
+        try {
+          const cached = JSON.parse(localStorage.getItem(CACHE_KEY));
+          if (cached && (Date.now() - cached.ts < CACHE_TTL_MS)) {
+            weatherGrid = cached.grid;
+            const tStr = new Date(cached.ts).toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit' });
+            statusEl.textContent = `已載入快取 (${tStr})｜點地球可探測數值`;
+            loader.classList.remove('show');
+            renderWeatherField();
+            startWindAnimation();
+            return;
+          }
+        } catch (e) {}
+      }
+
+      loader.classList.add('show');
+      statusEl.textContent = '正在向 Open-Meteo 抓取全球網格...';
+
+      try {
+        const allPoints = [];
+        for (let r = 0; r < LATS.length; r++) {
+          for (let c = 0; c < LONS.length; c++) {
+            allPoints.push({ r, c, lat: LATS[r], lon: LONS[c] });
+          }
+        }
+
+        const mid = Math.ceil(allPoints.length / 2);
+        const [res1, res2] = await Promise.all([
+          fetchBatch(allPoints.slice(0, mid)),
+          fetchBatch(allPoints.slice(mid))
+        ]);
+        const merged = [...res1, ...res2];
+
+        const grid = Array.from({ length: LATS.length }, () => new Array(LONS.length));
+        merged.forEach((item, idx) => {
+          const { r, c } = allPoints[idx];
+          const h = item.hourly || {};
+          const w10  = windToUV(h.wind_speed_10m?.[0], h.wind_direction_10m?.[0]);
+          const w850 = windToUV(h.wind_speed_850hPa?.[0], h.wind_direction_850hPa?.[0]);
+          const w250 = windToUV(h.wind_speed_250hPa?.[0], h.wind_direction_250hPa?.[0]);
+
+          grid[r][c] = {
+            t2m:   h.temperature_2m?.[0] ?? 15,
+            cloud: h.cloud_cover?.[0] ?? 0,
+            u10:   w10.u,  v10: w10.v,
+            t850:  h.temperature_850hPa?.[0] ?? 5,
+            u850:  w850.u, v850: w850.v,
+            t500:  h.temperature_500hPa?.[0] ?? -20,
+            u250:  w250.u, v250: w250.v
+          };
+        });
+
+        weatherGrid = grid;
+        const now = Date.now();
+        localStorage.setItem(CACHE_KEY, JSON.stringify({ ts: now, grid }));
+        const tStr = new Date(now).toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit' });
+        statusEl.textContent = `即時更新 ${tStr}｜SST ${GIBS_SST_DATE}`;
+        renderWeatherField();
+        startWindAnimation();
+      } catch (err) {
+        console.error(err);
+        statusEl.textContent = '離線或連線逾時，嘗試使用舊快取';
+        try {
+          const cached = JSON.parse(localStorage.getItem(CACHE_KEY));
+          if (cached) {
+            weatherGrid = cached.grid;
+            renderWeatherField();
+            startWindAnimation();
+          }
+        } catch (e) {}
+      } finally {
+        loader.classList.remove('show');
+      }
+    }
+
+    // =========================================================
+    // 4. Bilinear Interpolation on Global Grid
+    // =========================================================
+    function sampleGrid(lon, lat) {
+      if (!weatherGrid) return null;
+      const xLon = ((lon + 180) % 360 + 360) % 360 - 180;
+      const yLat = Math.max(LATS[0], Math.min(LATS[LATS.length - 1], lat));
+
+      let r0 = 0;
+      for (let i = 0; i < LATS.length - 1; i++) {
+        if (yLat >= LATS[i] && yLat <= LATS[i + 1]) { r0 = i; break; }
+      }
+      const r1 = Math.min(LATS.length - 1, r0 + 1);
+      const ty = (LATS[r1] === LATS[r0]) ? 0 : (yLat - LATS[r0]) / (LATS[r1] - LATS[r0]);
+
+      const cFloat = (xLon + 180) / LON_STEP;
+      let c0 = Math.floor(cFloat) % LONS.length;
+      if (c0 < 0) c0 += LONS.length;
+      const c1 = (c0 + 1) % LONS.length;
+      const tx = cFloat - Math.floor(cFloat);
+
+      const p00 = weatherGrid[r0][c0];
+      const p10 = weatherGrid[r0][c1];
+      const p01 = weatherGrid[r1][c0];
+      const p11 = weatherGrid[r1][c1];
+
+      const lerp = (k) => {
+        const a = p00[k] * (1 - tx) + p10[k] * tx;
+        const b = p01[k] * (1 - tx) + p11[k] * tx;
+        return a * (1 - ty) + b * ty;
+      };
+
+      return {
+        t2m: lerp('t2m'), cloud: lerp('cloud'),
+        u10: lerp('u10'), v10: lerp('v10'),
+        t850: lerp('t850'), u850: lerp('u850'), v850: lerp('v850'),
+        t500: lerp('t500'), u250: lerp('u250'), v250: lerp('v250')
+      };
+    }
+
+    // =========================================================
+    // 5. Color Scales & Native 3D Globe Heatmap Field
+    // =========================================================
+    function rgbStr(c) {
+      return `rgb(${c[0]},${c[1]},${c[2]})`;
+    }
+
+    function lerpColor(stops, val) {
+      if (val <= stops[0][0]) return rgbStr(stops[0][1]);
+      if (val >= stops[stops.length - 1][0]) return rgbStr(stops[stops.length - 1][1]);
+      for (let i = 0; i < stops.length - 1; i++) {
+        const [v0, c0] = stops[i];
+        const [v1, c1] = stops[i + 1];
+        if (val >= v0 && val <= v1) {
+          const t = (val - v0) / (v1 - v0);
+          const r = Math.round(c0[0] + (c1[0] - c0[0]) * t);
+          const g = Math.round(c0[1] + (c1[1] - c0[1]) * t);
+          const b = Math.round(c0[2] + (c1[2] - c0[2]) * t);
+          return `rgb(${r},${g},${b})`;
+        }
+      }
+      return 'rgb(0,0,0)';
+    }
+
+    const COLOR_STOPS = {
+      warm850: [
+        [-30, [109, 40, 217]],
+        [-15, [59, 130, 246]],
+        [0,   [6, 182, 212]],
+        [10,  [34, 197, 94]],
+        [16,  [250, 204, 21]],
+        [20,  [249, 115, 22]],
+        [26,  [225, 29, 72]]
+      ],
+      vortex250: [
+        [-45, [192, 132, 252]],
+        [-35, [124, 58, 237]],
+        [-25, [37, 99, 235]],
+        [-15, [14, 165, 233]],
+        [-8,  [16, 185, 129]],
+        [-2,  [245, 158, 11]]
+      ],
+      surface: [
+        [-30, [139, 92, 246]],
+        [-10, [59, 130, 246]],
+        [5,   [6, 182, 212]],
+        [18,  [34, 197, 94]],
+        [25,  [250, 204, 21]],
+        [30,  [249, 115, 22]],
+        [36,  [220, 38, 38]]
+      ]
+    };
+
+    function updateLegend() {
+      const minEl = document.getElementById('legend-min');
+      const maxEl = document.getElementById('legend-max');
+      const barEl = document.getElementById('legend-bar');
+
+      if (currentMode === 'warm850') {
+        minEl.textContent = '850hPa 冷 -30°C';
+        maxEl.textContent = '暖氣團 +26°C';
+        barEl.style.background = 'linear-gradient(90deg, #6d28d9, #3b82f6, #06b6d4, #22c55e, #facc15, #f97316, #e11d48)';
+      } else if (currentMode === 'vortex250') {
+        minEl.textContent = '極渦冷心 -45°C';
+        maxEl.textContent = '-2°C (高空)';
+        barEl.style.background = 'linear-gradient(90deg, #c084fc, #7c3aed, #2563eb, #0ea5e9, #10b981, #f59e0b)';
+      } else if (currentMode === 'clouds') {
+        minEl.textContent = '晴朗 0%';
+        maxEl.textContent = '濃密雲層 100%';
+        barEl.style.background = 'linear-gradient(90deg, rgba(255,255,255,0.05), rgba(200,225,255,0.5), #ffffff)';
+      } else {
+        minEl.textContent = '地面 -30°C';
+        maxEl.textContent = '+36°C';
+        barEl.style.background = 'linear-gradient(90deg, #8b5cf6, #3b82f6, #06b6d4, #22c55e, #facc15, #f97316, #dc2626)';
+      }
+    }
+
+    function renderWeatherField() {
+      if (!weatherGrid || !map.getSource('weather-field')) return;
+      updateLegend();
+
+      const features = [];
+      const dLat = 5;
+      const dLon = 6;
+
+      for (let lat = -75; lat < 85; lat += dLat) {
+        for (let lon = -180; lon < 180; lon += dLon) {
+          const s = sampleGrid(lon + dLon / 2, lat + dLat / 2);
+          let color = 'rgb(255,255,255)';
+          let opacity = 0.42;
+
+          if (currentMode === 'warm850') {
+            color = lerpColor(COLOR_STOPS.warm850, s.t850);
+            opacity = s.t850 >= 16 ? 0.52 : 0.36;
+          } else if (currentMode === 'vortex250') {
+            color = lerpColor(COLOR_STOPS.vortex250, s.t500);
+            opacity = s.t500 <= -25 ? 0.54 : 0.28;
+          } else if (currentMode === 'clouds') {
+            if (s.cloud < 15) continue;
+            color = '#e6f2ff';
+            opacity = Math.min(0.82, (s.cloud / 100) * 0.8);
+          } else {
+            color = lerpColor(COLOR_STOPS.surface, s.t2m);
+            opacity = 0.42;
+          }
+
+          features.push({
+            type: 'Feature',
+            properties: { color, opacity },
+            geometry: {
+              type: 'Polygon',
+              coordinates: [[
+                [lon, lat], [lon + dLon, lat],
+                [lon + dLon, lat + dLat], [lon, lat + dLat], [lon, lat]
+              ]]
+            }
+          });
+        }
+      }
+
+      map.getSource('weather-field').setData({ type: 'FeatureCollection', features });
+    }
+
+    // =========================================================
+    // 6. Animated 3D-Projected Wind Particles Overlay
+    // =========================================================
+    const canvas = document.getElementById('wind-canvas');
+    const ctx = canvas.getContext('2d');
+    const PARTICLE_COUNT = window.innerWidth < 600 ? 750 : 1200;
+    let particles = [];
+    let animStarted = false;
+
+    function resizeCanvas() {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = window.innerWidth * dpr;
+      canvas.height = window.innerHeight * dpr;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    window.addEventListener('resize', resizeCanvas);
+    resizeCanvas();
+
+    function spawnParticle() {
+      return {
+        lon: Math.random() * 360 - 180,
+        lat: (Math.random() * 158) - 73,
+        age: Math.floor(Math.random() * 65),
+        maxAge: 50 + Math.floor(Math.random() * 55)
+      };
+    }
+
+    function initParticles() {
+      particles = Array.from({ length: PARTICLE_COUNT }, spawnParticle);
+    }
+
+    function getCameraVec() {
+      const c = map.getCenter();
+      const latR = c.lat * DEG2RAD;
+      const lonR = c.lng * DEG2RAD;
+      return {
+        x: Math.cos(latR) * Math.cos(lonR),
+        y: Math.cos(latR) * Math.sin(lonR),
+        z: Math.sin(latR)
+      };
+    }
+
+    function isFrontHemisphere(lon, lat, camVec) {
+      const latR = lat * DEG2RAD;
+      const lonR = lon * DEG2RAD;
+      const dot = (Math.cos(latR) * Math.cos(lonR) * camVec.x) +
+                  (Math.cos(latR) * Math.sin(lonR) * camVec.y) +
+                  (Math.sin(latR) * camVec.z);
+      return dot > 0.12;
+    }
+
+    map.on('move', () => {
+      ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+    });
+
+    function startWindAnimation() {
+      if (animStarted) return;
+      animStarted = true;
+      initParticles();
+
+      function frame() {
+        requestAnimationFrame(frame);
+        if (!showWind || !weatherGrid) {
+          ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+          return;
+        }
+
+        ctx.globalCompositeOperation = 'destination-in';
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.88)';
+        ctx.fillRect(0, 0, window.innerWidth, window.innerHeight);
+        ctx.globalCompositeOperation = 'source-over';
+
+        const camVec = getCameraVec();
+        const zoom = map.getZoom();
+        const checkHemi = zoom < 3.5;
+        const w = window.innerWidth;
+        const h = window.innerHeight;
+        const speedScale = currentMode === 'vortex250' ? 0.0085 : 0.018;
+
+        ctx.lineCap = 'round';
+
+        for (let i = 0; i < particles.length; i++) {
+          const p = particles[i];
+          p.age++;
+          if (p.age > p.maxAge || p.lat > 85.5 || p.lat < -74) {
+            particles[i] = spawnParticle();
+            continue;
+          }
+
+          if (checkHemi && !isFrontHemisphere(p.lon, p.lat, camVec)) {
+            continue;
+          }
+
+          const s = sampleGrid(p.lon, p.lat);
+          let u, v;
+          if (currentMode === 'vortex250') {
+            u = s.u250; v = s.v250;
+          } else if (currentMode === 'warm850') {
+            u = s.u850; v = s.v850;
+          } else {
+            u = s.u10; v = s.v10;
+          }
+
+          const spd = Math.hypot(u, v);
+          const cosLat = Math.max(0.18, Math.cos(p.lat * DEG2RAD));
+          const nextLon = ((p.lon + (u * speedScale) / cosLat + 540) % 360) - 180;
+          const nextLat = Math.max(-75, Math.min(86, p.lat + v * speedScale));
+
+          const pt1 = map.project([p.lon, p.lat]);
+          const pt2 = map.project([nextLon, nextLat]);
+
+          p.lon = nextLon;
+          p.lat = nextLat;
+
+          if (pt1.x < -10 || pt1.x > w + 10 || pt1.y < -10 || pt1.y > h + 10) continue;
+          const dist = Math.hypot(pt2.x - pt1.x, pt2.y - pt1.y);
+          if (dist > 60 || dist < 0.2) continue;
+
+          if (currentMode === 'vortex250') {
+            ctx.strokeStyle = spd > 140 ? 'rgba(244, 114, 182, 0.92)'
+                            : spd > 90  ? 'rgba(125, 211, 252, 0.85)'
+                            : 'rgba(226, 232, 240, 0.5)';
+            ctx.lineWidth = spd > 120 ? 1.8 : 1.2;
+          } else {
+            ctx.strokeStyle = spd > 45 ? 'rgba(251, 191, 36, 0.9)'
+                            : spd > 22 ? 'rgba(186, 230, 253, 0.78)'
+                            : 'rgba(255, 255, 255, 0.45)';
+            ctx.lineWidth = spd > 40 ? 1.6 : 1.15;
+          }
+
+          ctx.beginPath();
+          ctx.moveTo(pt1.x, pt1.y);
+          ctx.lineTo(pt2.x, pt2.y);
+          ctx.stroke();
+        }
+      }
+      requestAnimationFrame(frame);
+    }
+
+    // =========================================================
+    // 7. Tap on Globe to Probe Local Atmosphere
+    // =========================================================
+    map.on('click', (e) => {
+      if (!weatherGrid) return;
+      const { lng, lat } = e.lngLat;
+      const s = sampleGrid(lng, lat);
+      const spd10  = Math.round(Math.hypot(s.u10, s.v10));
+      const spd250 = Math.round(Math.hypot(s.u250, s.v250));
+
+      const latStr = `${Math.abs(lat).toFixed(1)}°${lat >= 0 ? 'N' : 'S'}`;
+      const lonStr = `${Math.abs(lng).toFixed(1)}°${lng >= 0 ? 'E' : 'W'}`;
+      document.getElementById('probe-title').textContent = `📍 探測點 (${latStr}, ${lonStr})`;
+
+      document.getElementById('probe-grid').innerHTML = `
+        <div class="probe-item">
+          <div class="probe-label">850hPa 氣團</div>
+          <div class="probe-val" style="color:${s.t850 >= 16 ? '#fb923c' : '#38bdf8'}">${s.t850.toFixed(1)}°C</div>
+        </div>
+        <div class="probe-item">
+          <div class="probe-label">250hPa 極渦噴流</div>
+          <div class="probe-val" style="color:#c084fc">${spd250} km/h</div>
+        </div>
+        <div class="probe-item">
+          <div class="probe-label">500hPa 高空溫</div>
+          <div class="probe-val">${s.t500.toFixed(1)}°C</div>
+        </div>
+        <div class="probe-item">
+          <div class="probe-label">地面氣溫 (2m)</div>
+          <div class="probe-val">${s.t2m.toFixed(1)}°C</div>
+        </div>
+        <div class="probe-item">
+          <div class="probe-label">地面風速 (10m)</div>
+          <div class="probe-val">${spd10} km/h</div>
+        </div>
+        <div class="probe-item">
+          <div class="probe-label">即時總雲量</div>
+          <div class="probe-val">${Math.round(s.cloud)}%</div>
+        </div>
+      `;
+      document.getElementById('probe-card').classList.add('show');
+    });
+
+    document.getElementById('probe-close').addEventListener('click', () => {
+      document.getElementById('probe-card').classList.remove('show');
+    });
+
+    // =========================================================
+    // 8. UI Controls & Event Listeners
+    // =========================================================
+    function setMode(mode) {
+      currentMode = mode;
+      document.querySelectorAll('.mode-btn').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.mode === mode);
+      });
+      ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+      renderWeatherField();
+    }
+
+    document.querySelectorAll('.mode-btn').forEach(btn => {
+      btn.addEventListener('click', () => setMode(btn.dataset.mode));
+    });
+
+    document.querySelectorAll('.chip').forEach(chip => {
+      chip.addEventListener('click', () => {
+        document.querySelectorAll('.chip').forEach(c => c.classList.remove('active'));
+        chip.classList.add('active');
+        const p = PRESETS[chip.dataset.preset];
+        map.flyTo({ center: p.center, zoom: p.zoom, pitch: p.pitch, bearing: p.bearing, duration: 1400 });
+        setMode(p.mode);
+        showSST = p.sst;
+        document.getElementById('toggle-sst').classList.toggle('on', showSST);
+        map.setLayoutProperty('layer-nasa-sst', 'visibility', showSST ? 'visible' : 'none');
+      });
+    });
+
+    document.getElementById('toggle-wind').addEventListener('click', (e) => {
+      showWind = !showWind;
+      e.currentTarget.classList.toggle('on', showWind);
+      if (!showWind) ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+    });
+
+    document.getElementById('toggle-sst').addEventListener('click', (e) => {
+      showSST = !showSST;
+      e.currentTarget.classList.toggle('on', showSST);
+      map.setLayoutProperty('layer-nasa-sst', 'visibility', showSST ? 'visible' : 'none');
+    });
+
+    document.getElementById('toggle-nasa-cloud').addEventListener('click', (e) => {
+      showNasaCloud = !showNasaCloud;
+      e.currentTarget.classList.toggle('on', showNasaCloud);
+      map.setLayoutProperty('layer-nasa-cloud', 'visibility', showNasaCloud ? 'visible' : 'none');
+    });
+
+    document.getElementById('toggle-markers').addEventListener('click', (e) => {
+      showMarkers = !showMarkers;
+      e.currentTarget.classList.toggle('on', showMarkers);
+      map.setLayoutProperty('key-markers-circle', 'visibility', showMarkers ? 'visible' : 'none');
+    });
+
+    document.getElementById('btn-basemap').addEventListener('click', (e) => {
+      useSatelliteBase = !useSatelliteBase;
+      map.setLayoutProperty('base-dark', 'visibility', useSatelliteBase ? 'none' : 'visible');
+      map.setLayoutProperty('base-sat', 'visibility', useSatelliteBase ? 'visible' : 'none');
+      e.currentTarget.textContent = useSatelliteBase ? '🗺️' : '🛰️';
+    });
+
+    document.getElementById('btn-refresh').addEventListener('click', () => {
+      initWeatherData(true);
+    });
+
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('./sw.js').catch(() => {});
+    }
+  </script>
+</body>
+</html>

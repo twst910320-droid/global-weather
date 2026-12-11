@@ -2,12 +2,15 @@
 <html lang="zh-TW">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="description" content="Global Weather 3D：3D 地球上的 850hPa 冷暖氣團、250hPa 北極渦流、即時全球雲圖與地面風溫場。" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="全球氣象3D" />
   <meta name="theme-color" content="#050b14" />
   <title>Global Weather 3D｜極渦與全球雲圖</title>
+  <noscript><p style="padding:20px">這個 App 需要開啟 JavaScript 才能顯示 3D 氣象地球。</p></noscript>
   <link rel="icon" type="image/png" sizes="512x512" href="./icon.png" />
   <link rel="apple-touch-icon" sizes="512x512" href="./icon.png" />
   <link rel="manifest" href="./manifest.json" />
@@ -204,13 +207,13 @@
     <div class="brand-card">
       <div class="brand-title">
         <img src="./icon.png" class="brand-icon" alt="Global Weather 3D" onerror="this.style.display='none'" />
-        Global Weather 3D <span class="badge">v1.1</span>
+        Global Weather 3D <span class="badge">v1.2</span>
       </div>
       <div class="status-line" id="status-text">初始化全球氣象模型...</div>
     </div>
     <div class="top-actions">
-      <button class="icon-btn" id="btn-basemap" title="切換衛星/暗色底圖">🛰️</button>
-      <button class="icon-btn" id="btn-refresh" title="重新抓取即時氣象">🔄</button>
+      <button class="icon-btn" id="btn-basemap" title="切換衛星/暗色底圖" aria-label="切換衛星或暗色底圖">🛰️</button>
+      <button class="icon-btn" id="btn-refresh" title="重新抓取即時氣象" aria-label="重新抓取即時氣象">🔄</button>
     </div>
   </div>
 
@@ -226,7 +229,7 @@
   <div class="probe-card" id="probe-card">
     <div class="probe-head">
       <span id="probe-title">📍 探測點</span>
-      <button class="probe-close" id="probe-close">✕</button>
+      <button class="probe-close" id="probe-close" aria-label="關閉探測卡片">✕</button>
     </div>
     <div class="probe-grid" id="probe-grid"></div>
   </div>
@@ -266,7 +269,13 @@
     // =========================================================
     // 1. Constants & Global Grid Config
     // =========================================================
-    const CACHE_KEY = 'gw3d_grid_v1_1';
+    const CACHE_KEY = 'gw3d_grid_v1_2';
+    const LEGACY_CACHE_KEY = 'gw3d_grid_v1_1';
+    // v1.1 -> v1.2 upgrade: keep the old cached grid usable once.
+    function readGridCache() {
+      try { return JSON.parse(localStorage.getItem(CACHE_KEY)); } catch (e) {}
+      try { return JSON.parse(localStorage.getItem(LEGACY_CACHE_KEY)); } catch (e) { return null; }
+    }
     const CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
     const DEG2RAD = Math.PI / 180;
 
@@ -295,12 +304,17 @@
       return d.toISOString().slice(0, 10);
     }
 
-    const GIBS_SST_DATE = getGibsDate(3);   // GHRSST L4 MUR typically lags 2-3 days
-    const GIBS_CLOUD_DATE = getGibsDate(1); // VIIRS TrueColor typically lags ~1 day
+    const GIBS_SST_DATE = getGibsDate(4);   // GHRSST L4 MUR typically lags 2-3 days; 4d is safer on weekends/holidays
+    const GIBS_CLOUD_DATE = getGibsDate(2); // VIIRS TrueColor typically lags ~1 day; 2d is safer when processing slips
 
     // =========================================================
     // 2. Initialize MapLibre GL JS v5 (3D Globe)
     // =========================================================
+    if (typeof maplibregl === 'undefined') {
+      document.getElementById('loader-text').textContent = '地圖程式庫載入失敗，請檢查網路後重新整理頁面。';
+      document.getElementById('status-text').textContent = '地圖程式庫載入失敗';
+      throw new Error('MapLibre failed to load from CDN');
+    }
     const map = new maplibregl.Map({
       container: 'map',
       center: [128, 20],
@@ -361,6 +375,12 @@
       }
     });
 
+    map.on('error', (e) => {
+      console.error('Map error:', e && e.error);
+      const statusEl = document.getElementById('status-text');
+      if (statusEl) statusEl.textContent = '地圖載入遇到問題，請稍後重新整理';
+    });
+
     map.on('style.load', () => {
       map.setProjection({ type: 'globe' });
 
@@ -411,19 +431,40 @@
     // =========================================================
     // 3. Fetch Global Atmosphere Data from Open-Meteo
     // =========================================================
+    function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+    async function fetchWithTimeout(url, timeoutMs = 10000) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        return await fetch(url, { signal: controller.signal });
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
     async function fetchBatch(points) {
       const lats = points.map(p => p.lat).join(',');
       const lons = points.map(p => p.lon).join(',');
       const vars = [
         'temperature_2m', 'cloud_cover', 'wind_speed_10m', 'wind_direction_10m',
         'temperature_850hPa', 'wind_speed_850hPa', 'wind_direction_850hPa',
-        'temperature_500hPa', 'wind_speed_250hPa', 'wind_direction_250hPa'
+        'temperature_500hPa', 'temperature_250hPa', 'wind_speed_250hPa', 'wind_direction_250hPa'
       ].join(',');
 
       const url = `https://api.open-meteo.com/v1/forecast?latitude=${lats}&longitude=${lons}&hourly=${vars}&forecast_hours=1&wind_speed_unit=kmh&timezone=GMT`;
-      const res = await fetch(url);
-      if (!res.ok) throw new Error(`API HTTP ${res.status}`);
-      return res.json();
+      let lastErr = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const res = await fetchWithTimeout(url, 10000);
+          if (!res.ok) throw new Error(`API HTTP ${res.status}`);
+          return await res.json();
+        } catch (err) {
+          lastErr = err;
+          if (attempt === 0) await sleep(1000);
+        }
+      }
+      throw lastErr;
     }
 
     function windToUV(speedKmh, dirDeg) {
@@ -441,7 +482,7 @@
 
       if (!forceRefresh) {
         try {
-          const cached = JSON.parse(localStorage.getItem(CACHE_KEY));
+          const cached = readGridCache();
           if (cached && (Date.now() - cached.ts < CACHE_TTL_MS)) {
             weatherGrid = cached.grid;
             const tStr = new Date(cached.ts).toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit' });
@@ -466,14 +507,26 @@
         }
 
         const mid = Math.ceil(allPoints.length / 2);
-        const [res1, res2] = await Promise.all([
-          fetchBatch(allPoints.slice(0, mid)),
-          fetchBatch(allPoints.slice(mid))
-        ]);
-        const merged = [...res1, ...res2];
+        const batches = [allPoints.slice(0, mid), allPoints.slice(mid)];
+        const settled = await Promise.allSettled(batches.map((b) => fetchBatch(b)));
+        // Partial success is still usable: fill failed points from the old
+        // cache below, instead of throwing the whole update away.
+        const oldCached = (() => { try { return readGridCache(); } catch (e) { return null; } })();
+        if (settled.every((r) => r.status === 'rejected')) {
+          throw settled[0].reason || new Error('All Open-Meteo batches failed');
+        }
+        if (settled.some((r) => r.status === 'rejected')) {
+          statusEl.textContent = '部分氣象網格抓取失敗，使用舊資料補齊中...';
+        }
+        const merged = [];
+        settled.forEach((result, bi) => {
+          if (result.status === 'fulfilled') {
+            merged.push(...result.value.map((item, i) => ({ item, idx: bi === 0 ? i : mid + i })));
+          }
+        });
 
         const grid = Array.from({ length: LATS.length }, () => new Array(LONS.length));
-        merged.forEach((item, idx) => {
+        merged.forEach(({ item, idx }) => {
           const { r, c } = allPoints[idx];
           const h = item.hourly || {};
           const w10  = windToUV(h.wind_speed_10m?.[0], h.wind_direction_10m?.[0]);
@@ -487,13 +540,25 @@
             t850:  h.temperature_850hPa?.[0] ?? 5,
             u850:  w850.u, v850: w850.v,
             t500:  h.temperature_500hPa?.[0] ?? -20,
+            t250:  h.temperature_250hPa?.[0] ?? -45,
             u250:  w250.u, v250: w250.v
           };
         });
 
+        // Fill any points missing from a failed batch.
+        for (let r = 0; r < LATS.length; r++) {
+          for (let c = 0; c < LONS.length; c++) {
+            if (!grid[r][c]) {
+              grid[r][c] = (oldCached && oldCached.grid && oldCached.grid[r] && oldCached.grid[r][c]) || {
+                t2m: 15, cloud: 0, u10: 0, v10: 0, t850: 5, u850: 0, v850: 0, t500: -20, t250: -45, u250: 0, v250: 0
+              };
+            }
+          }
+        }
+
         weatherGrid = grid;
         const now = Date.now();
-        localStorage.setItem(CACHE_KEY, JSON.stringify({ ts: now, grid }));
+        try { localStorage.setItem(CACHE_KEY, JSON.stringify({ ts: now, grid })); } catch (e) { console.warn('Cache save failed:', e); }
         const tStr = new Date(now).toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit' });
         statusEl.textContent = `即時更新 ${tStr}｜SST ${GIBS_SST_DATE}`;
         renderWeatherField();
@@ -502,7 +567,7 @@
         console.error(err);
         statusEl.textContent = '離線或連線逾時，嘗試使用舊快取';
         try {
-          const cached = JSON.parse(localStorage.getItem(CACHE_KEY));
+          const cached = readGridCache();
           if (cached) {
             weatherGrid = cached.grid;
             renderWeatherField();
@@ -550,7 +615,7 @@
         t2m: lerp('t2m'), cloud: lerp('cloud'),
         u10: lerp('u10'), v10: lerp('v10'),
         t850: lerp('t850'), u850: lerp('u850'), v850: lerp('v850'),
-        t500: lerp('t500'), u250: lerp('u250'), v250: lerp('v250')
+        t500: lerp('t500'), t250: lerp('t250'), u250: lerp('u250'), v250: lerp('v250')
       };
     }
 
@@ -589,12 +654,12 @@
         [26,  [225, 29, 72]]
       ],
       vortex250: [
-        [-45, [192, 132, 252]],
-        [-35, [124, 58, 237]],
-        [-25, [37, 99, 235]],
-        [-15, [14, 165, 233]],
-        [-8,  [16, 185, 129]],
-        [-2,  [245, 158, 11]]
+        [-60, [192, 132, 252]],
+        [-50, [124, 58, 237]],
+        [-40, [37, 99, 235]],
+        [-30, [14, 165, 233]],
+        [-20, [16, 185, 129]],
+        [-10, [245, 158, 11]]
       ],
       surface: [
         [-30, [139, 92, 246]],
@@ -617,8 +682,8 @@
         maxEl.textContent = '暖氣團 +26°C';
         barEl.style.background = 'linear-gradient(90deg, #6d28d9, #3b82f6, #06b6d4, #22c55e, #facc15, #f97316, #e11d48)';
       } else if (currentMode === 'vortex250') {
-        minEl.textContent = '極渦冷心 -45°C';
-        maxEl.textContent = '-2°C (高空)';
+        minEl.textContent = '極渦冷心 -60°C';
+        maxEl.textContent = '-10°C (250hPa)';
         barEl.style.background = 'linear-gradient(90deg, #c084fc, #7c3aed, #2563eb, #0ea5e9, #10b981, #f59e0b)';
       } else if (currentMode === 'clouds') {
         minEl.textContent = '晴朗 0%';
@@ -649,8 +714,8 @@
             color = lerpColor(COLOR_STOPS.warm850, s.t850);
             opacity = s.t850 >= 16 ? 0.52 : 0.36;
           } else if (currentMode === 'vortex250') {
-            color = lerpColor(COLOR_STOPS.vortex250, s.t500);
-            opacity = s.t500 <= -25 ? 0.54 : 0.28;
+            color = lerpColor(COLOR_STOPS.vortex250, s.t250);
+            opacity = s.t250 <= -45 ? 0.54 : 0.28;
           } else if (currentMode === 'clouds') {
             if (s.cloud < 15) continue;
             color = '#e6f2ff';
@@ -692,7 +757,11 @@
       canvas.height = window.innerHeight * dpr;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
-    window.addEventListener('resize', resizeCanvas);
+    let resizeTimer = null;
+    window.addEventListener('resize', () => {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(resizeCanvas, 150);
+    });
     resizeCanvas();
 
     function spawnParticle() {
@@ -739,6 +808,7 @@
 
       function frame() {
         requestAnimationFrame(frame);
+        if (document.hidden) return;
         if (!showWind || !weatherGrid) {
           ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
           return;
@@ -840,8 +910,8 @@
           <div class="probe-val" style="color:#c084fc">${spd250} km/h</div>
         </div>
         <div class="probe-item">
-          <div class="probe-label">500hPa 高空溫</div>
-          <div class="probe-val">${s.t500.toFixed(1)}°C</div>
+          <div class="probe-label">250hPa 高空溫</div>
+          <div class="probe-val">${s.t250.toFixed(1)}°C</div>
         </div>
         <div class="probe-item">
           <div class="probe-label">地面氣溫 (2m)</div>
@@ -928,7 +998,21 @@
     });
 
     if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.register('./sw.js').catch(() => {});
+      navigator.serviceWorker.register('./sw.js').then((reg) => {
+        reg.addEventListener('updatefound', () => {
+          const worker = reg.installing;
+          if (!worker) return;
+          worker.addEventListener('statechange', () => {
+            if (worker.state === 'installed' && navigator.serviceWorker.controller) {
+              document.getElementById('status-text').textContent = '已有新版本，下次開啟時生效';
+            }
+          });
+        });
+      }).catch(() => {});
+      let swReloaded = false;
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (!swReloaded) { swReloaded = true; window.location.reload(); }
+      });
     }
   </script>
 </body>

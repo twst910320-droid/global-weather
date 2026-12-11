@@ -1,17 +1,1 @@
-{
-  "name": "Global Weather 3D｜極渦與全球雲圖",
-  "short_name": "全球氣象3D",
-  "start_url": "./index.html",
-  "display": "standalone",
-  "background_color": "#050b14",
-  "theme_color": "#050b14",
-  "orientation": "portrait",
-  "icons": [
-    {
-      "src": "./icon.png",
-      "sizes": "512x512",
-      "type": "image/png",
-      "purpose": "any maskable"
-    }
-  ]
-}
+{"background_color":"#050b14","categories":["weather","navigation"],"description":"3D 地球上的 850hPa 冷暖氣團、250hPa 北極渦流、即時全球雲圖與地面風溫場。","display":"standalone","display_override":["standalone","browser"],"icons":[{"purpose":"any","sizes":"512x512","src":"./icon.png","type":"image/png"},{"purpose":"maskable","sizes":"512x512","src":"./icon.png","type":"image/png"}],"id":"./","lang":"zh-TW","name":"Global Weather 3D｜極渦與全球雲圖","scope":"./","short_name":"全球氣象3D","start_url":"./","theme_color":"#050b14"}

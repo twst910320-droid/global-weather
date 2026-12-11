@@ -207,7 +207,7 @@
     <div class="brand-card">
       <div class="brand-title">
         <img src="./icon.png" class="brand-icon" alt="Global Weather 3D" onerror="this.style.display='none'" />
-        Global Weather 3D <span class="badge">v1.3</span>
+        Global Weather 3D <span class="badge">v1.4</span>
       </div>
       <div class="status-line" id="status-text">初始化全球氣象模型...</div>
     </div>
@@ -247,6 +247,7 @@
       <button class="mini-toggle on" id="toggle-wind">💨 風場流線</button>
       <button class="mini-toggle on" id="toggle-sst">🌊 聖嬰海溫 SST</button>
       <button class="mini-toggle" id="toggle-nasa-cloud">🛰️ NASA 實景雲圖</button>
+      <button class="mini-toggle" id="toggle-himawari" aria-label="切換向日葵 9 號即時雲圖">🌏 向日葵即時雲圖</button>
       <button class="mini-toggle on" id="toggle-markers">📍 熱區標記</button>
     </div>
 
@@ -269,9 +270,9 @@
     // =========================================================
     // 1. Constants & Global Grid Config
     // =========================================================
-    const CACHE_KEY = 'gw3d_grid_v1_3';
-    const LEGACY_CACHE_KEYS = ['gw3d_grid_v1_2', 'gw3d_grid_v1_1'];
-    // v1.1 -> v1.2 upgrade: keep the old cached grid usable once.
+    const CACHE_KEY = 'gw3d_grid_v1_4';
+    const LEGACY_CACHE_KEYS = ['gw3d_grid_v1_3', 'gw3d_grid_v1_2', 'gw3d_grid_v1_1'];
+    // Upgrade: keep older cached grids usable once.
     function readGridCache() {
       try { return JSON.parse(localStorage.getItem(CACHE_KEY)); } catch (e) {}
       for (const k of LEGACY_CACHE_KEYS) {
@@ -300,6 +301,23 @@
     let showSST = true;
     let showNasaCloud = false;
     let showMarkers = true;
+
+    // Himawari-9 (v1.4) via ExpTech: near-real-time satellite cloud imagery,
+    // ~1 scene every 10 min, no API key. True colour is daytime-only, so at
+    // night the map centre's solar elevation picks channel 13 IR instead.
+    // Coverage is only the Himawari disk (~93E-182); outside it the tiles
+    // are transparent and the NASA layer underneath still shows.
+    const HIMAWARI_NODES = [
+      { api: 'https://api.core-tnn1.exptech.dev', static: 'https://static.core-tnn1.exptech.dev' }, // Tainan, ~48h
+      { api: 'https://api.core-tyo1.exptech.dev', static: 'https://static.core-tyo1.exptech.dev' }   // Tokyo, ~24h
+    ];
+    const HIMAWARI_ATTRIBUTION = 'JMA Himawari-9 via NOAA Open Data, ExpTech Studio (exptech.dev)';
+    let showHimawari = false;
+    let himawariTime = null;
+    let himawariChannel = null; // 'truecolor' | '13'
+    let himawariNode = HIMAWARI_NODES[0];
+    let himawariLoading = false;
+    let himawariTimer = null;
 
     const PRESETS = {
       'tw-warm':   { center: [128, 20],  zoom: 2.9, pitch: 15, bearing: 0, mode: 'warm850',   sst: true },
@@ -1050,6 +1068,121 @@
     }
 
     // =========================================================
+    // 6b. Himawari-9 Near-Real-Time Cloud Imagery (v1.4)
+    // =========================================================
+    // Solar elevation at (lon, lat): > 0 means the sun is up there.
+    function isDaytimeAt(lon, lat, date = new Date()) {
+      const start = Date.UTC(date.getUTCFullYear(), 0, 0);
+      const dayOfYear = Math.floor((date.getTime() - start) / 86400000);
+      const decl = -23.44 * Math.cos((360 / 365) * (dayOfYear + 10) * DEG2RAD);
+      const utcHours = date.getUTCHours() + date.getUTCMinutes() / 60 + date.getUTCSeconds() / 3600;
+      const solarHours = utcHours + lon / 15;
+      const hourAngle = 15 * (solarHours - 12);
+      const elev = Math.asin(
+        Math.sin(lat * DEG2RAD) * Math.sin(decl * DEG2RAD) +
+        Math.cos(lat * DEG2RAD) * Math.cos(decl * DEG2RAD) * Math.cos(hourAngle * DEG2RAD)
+      );
+      return elev > 0;
+    }
+
+    function himawariChannelForCentre() {
+      try {
+        const c = map.getCenter();
+        return isDaytimeAt(c.lng, c.lat) ? 'truecolor' : '13';
+      } catch (e) {
+        return '13'; // IR works day and night; safe default
+      }
+    }
+
+    // ExpTech list is delta-encoded: [oldest, gap, gap, ...] in Unix seconds.
+    function decodeHimawariList(list) {
+      if (!Array.isArray(list) || list.length === 0) return null;
+      let t = 0;
+      for (const v of list) t += v;
+      return t;
+    }
+
+    async function fetchHimawariTime(node, channel) {
+      const res = await fetchWithTimeout(`${node.api}/api/v2/tiles/satellite/${channel}/list`, 10000);
+      if (!res.ok) throw new Error(`Himawari list HTTP ${res.status}`);
+      return decodeHimawariList(await res.json());
+    }
+
+    async function loadHimawari(forceRefresh = false) {
+      if (himawariLoading) return;
+      if (!map.getSource || !map.getSource('weather-field')) return; // style not ready yet
+      himawariLoading = true;
+      const statusEl = document.getElementById('status-text');
+      const prevStatus = statusEl ? statusEl.textContent : '';
+      if (statusEl) statusEl.textContent = '正在載入向日葵即時雲圖…';
+      try {
+        const channel = himawariChannelForCentre();
+        // Reuse the current scene unless forced or the channel changed
+        // (e.g. day -> night at the map centre).
+        if (!forceRefresh && himawariTime && channel === himawariChannel && map.getSource('himawari')) {
+          map.setLayoutProperty('layer-himawari', 'visibility', 'visible');
+          if (statusEl) statusEl.textContent = prevStatus;
+          return;
+        }
+        let time = null;
+        let node = himawariNode;
+        for (const candidate of HIMAWARI_NODES) {
+          try {
+            time = await fetchHimawariTime(candidate, channel);
+            if (time) { node = candidate; break; }
+          } catch (e) { console.warn('Himawari node failed:', candidate.api, e); }
+        }
+        if (!time) throw new Error('No Himawari scene available');
+        himawariNode = node;
+        himawariTime = time;
+        himawariChannel = channel;
+
+        if (map.getLayer('layer-himawari')) map.removeLayer('layer-himawari');
+        if (map.getSource('himawari')) map.removeSource('himawari');
+        map.addSource('himawari', {
+          type: 'raster',
+          tiles: [`${node.static}/api/v2/tiles/satellite/${channel}/normal/${time}/{z}/{x}/{y}.webp`],
+          tileSize: 256,
+          minzoom: 0,
+          maxzoom: 11,
+          attribution: HIMAWARI_ATTRIBUTION
+        });
+        // Above the model cloud/temperature field, below markers and labels,
+        // so real clouds replace the model blocks but markers stay visible.
+        const beforeId = map.getLayer('key-markers-circle') ? 'key-markers-circle' : 'base-labels';
+        map.addLayer({
+          id: 'layer-himawari',
+          type: 'raster',
+          source: 'himawari',
+          layout: { visibility: 'visible' },
+          paint: { 'raster-opacity': 0.85 }
+        }, beforeId);
+
+        const sceneTime = new Date(time * 1000).toLocaleTimeString('zh-TW', {
+          timeZone: 'Asia/Taipei', hour: '2-digit', minute: '2-digit'
+        });
+        const label = channel === 'truecolor' ? '向日葵真彩色' : '向日葵紅外線';
+        if (statusEl) statusEl.textContent = `${label} ${sceneTime}（台北）｜點地球可探測數值`;
+      } catch (err) {
+        console.error('Himawari failed:', err);
+        showHimawari = false;
+        document.getElementById('toggle-himawari').classList.remove('on');
+        if (statusEl) statusEl.textContent = '向日葵雲圖載入失敗，可改用 NASA 實景雲圖';
+      } finally {
+        himawariLoading = false;
+      }
+    }
+
+    function startHimawariRefresh() {
+      if (himawariTimer) return;
+      himawariTimer = setInterval(() => { if (showHimawari) loadHimawari(true); }, 10 * 60 * 1000);
+    }
+
+    function stopHimawariRefresh() {
+      if (himawariTimer) { clearInterval(himawariTimer); himawariTimer = null; }
+    }
+
+    // =========================================================
     // 7. Tap on Globe to Probe Local Atmosphere
     // =========================================================
     map.on('click', (e) => {
@@ -1142,6 +1275,20 @@
       showNasaCloud = !showNasaCloud;
       e.currentTarget.classList.toggle('on', showNasaCloud);
       map.setLayoutProperty('layer-nasa-cloud', 'visibility', showNasaCloud ? 'visible' : 'none');
+    });
+
+    document.getElementById('toggle-himawari').addEventListener('click', (e) => {
+      showHimawari = !showHimawari;
+      e.currentTarget.classList.toggle('on', showHimawari);
+      if (showHimawari) {
+        loadHimawari();
+        startHimawariRefresh();
+      } else {
+        stopHimawariRefresh();
+        if (map.getLayer('layer-himawari')) {
+          map.setLayoutProperty('layer-himawari', 'visibility', 'none');
+        }
+      }
     });
 
     document.getElementById('toggle-markers').addEventListener('click', (e) => {

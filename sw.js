@@ -1,5 +1,5 @@
-const CACHE_NAME = 'global-weather-3d-v1.3';
-const RUNTIME_CACHE = 'global-weather-3d-runtime-v1.3';
+const CACHE_NAME = 'global-weather-3d-v1.4';
+const RUNTIME_CACHE = 'global-weather-3d-runtime-v1.4';
 const MAX_RUNTIME_ENTRIES = 200;
 const SHELL_ASSETS = [
   './',
@@ -63,12 +63,14 @@ self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
 
-  // Network-first for live weather APIs & map tiles, but actually cache
+  // Network-first for live weather APIs, map tiles & Himawari scenes,
+  // but actually cache
   // successful responses so the offline fallback below can work.
   if (
     url.hostname.includes('open-meteo.com') ||
     url.hostname.includes('nasa.gov') ||
-    url.hostname.includes('arcgisonline.com')
+    url.hostname.includes('arcgisonline.com') ||
+    url.hostname.includes('exptech.dev')
   ) {
     event.respondWith(
       fetch(event.request)

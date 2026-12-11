@@ -207,7 +207,7 @@
     <div class="brand-card">
       <div class="brand-title">
         <img src="./icon.png" class="brand-icon" alt="Global Weather 3D" onerror="this.style.display='none'" />
-        Global Weather 3D <span class="badge">v1.2</span>
+        Global Weather 3D <span class="badge">v1.3</span>
       </div>
       <div class="status-line" id="status-text">初始化全球氣象模型...</div>
     </div>
@@ -269,13 +269,17 @@
     // =========================================================
     // 1. Constants & Global Grid Config
     // =========================================================
-    const CACHE_KEY = 'gw3d_grid_v1_2';
-    const LEGACY_CACHE_KEY = 'gw3d_grid_v1_1';
+    const CACHE_KEY = 'gw3d_grid_v1_3';
+    const LEGACY_CACHE_KEYS = ['gw3d_grid_v1_2', 'gw3d_grid_v1_1'];
     // v1.1 -> v1.2 upgrade: keep the old cached grid usable once.
     function readGridCache() {
       try { return JSON.parse(localStorage.getItem(CACHE_KEY)); } catch (e) {}
-      try { return JSON.parse(localStorage.getItem(LEGACY_CACHE_KEY)); } catch (e) { return null; }
+      for (const k of LEGACY_CACHE_KEYS) {
+        try { const v = JSON.parse(localStorage.getItem(k)); if (v) return v; } catch (e) {}
+      }
+      return null;
     }
+    const LOCAL_CACHE_KEY = 'gw3d_local_v1_3';
     const CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
     const DEG2RAD = Math.PI / 180;
 
@@ -285,6 +289,11 @@
     const LON_STEP = 24;
 
     let weatherGrid = null;
+    // Zoom-in refinement (v1.3): a denser grid fetched only for the visible
+    // area, so cloud/temperature cells stop being 5° x 6° blocks when zoomed.
+    let localGrid = null; // { lats, lons, grid, ts, key, stepLon, stepLat }
+    let localLoading = false;
+    let localTimer = null;
     let currentMode = 'warm850'; // warm850 | vortex250 | clouds | surface
     let useSatelliteBase = false;
     let showWind = true;
@@ -467,6 +476,22 @@
       throw lastErr;
     }
 
+    function pointFromHourly(h) {
+      const w10  = windToUV(h.wind_speed_10m?.[0], h.wind_direction_10m?.[0]);
+      const w850 = windToUV(h.wind_speed_850hPa?.[0], h.wind_direction_850hPa?.[0]);
+      const w250 = windToUV(h.wind_speed_250hPa?.[0], h.wind_direction_250hPa?.[0]);
+      return {
+        t2m:   h.temperature_2m?.[0] ?? 15,
+        cloud: h.cloud_cover?.[0] ?? 0,
+        u10:   w10.u,  v10: w10.v,
+        t850:  h.temperature_850hPa?.[0] ?? 5,
+        u850:  w850.u, v850: w850.v,
+        t500:  h.temperature_500hPa?.[0] ?? -20,
+        t250:  h.temperature_250hPa?.[0] ?? -45,
+        u250:  w250.u, v250: w250.v
+      };
+    }
+
     function windToUV(speedKmh, dirDeg) {
       const rad = (dirDeg || 0) * DEG2RAD;
       const spd = speedKmh || 0;
@@ -490,6 +515,7 @@
             loader.classList.remove('show');
             renderWeatherField();
             startWindAnimation();
+            scheduleLocalGridFetch();
             return;
           }
         } catch (e) {}
@@ -528,21 +554,7 @@
         const grid = Array.from({ length: LATS.length }, () => new Array(LONS.length));
         merged.forEach(({ item, idx }) => {
           const { r, c } = allPoints[idx];
-          const h = item.hourly || {};
-          const w10  = windToUV(h.wind_speed_10m?.[0], h.wind_direction_10m?.[0]);
-          const w850 = windToUV(h.wind_speed_850hPa?.[0], h.wind_direction_850hPa?.[0]);
-          const w250 = windToUV(h.wind_speed_250hPa?.[0], h.wind_direction_250hPa?.[0]);
-
-          grid[r][c] = {
-            t2m:   h.temperature_2m?.[0] ?? 15,
-            cloud: h.cloud_cover?.[0] ?? 0,
-            u10:   w10.u,  v10: w10.v,
-            t850:  h.temperature_850hPa?.[0] ?? 5,
-            u850:  w850.u, v850: w850.v,
-            t500:  h.temperature_500hPa?.[0] ?? -20,
-            t250:  h.temperature_250hPa?.[0] ?? -45,
-            u250:  w250.u, v250: w250.v
-          };
+          grid[r][c] = pointFromHourly(item.hourly || {});
         });
 
         // Fill any points missing from a failed batch.
@@ -563,6 +575,7 @@
         statusEl.textContent = `即時更新 ${tStr}｜SST ${GIBS_SST_DATE}`;
         renderWeatherField();
         startWindAnimation();
+        scheduleLocalGridFetch();
       } catch (err) {
         console.error(err);
         statusEl.textContent = '離線或連線逾時，嘗試使用舊快取';
@@ -617,6 +630,135 @@
         t850: lerp('t850'), u850: lerp('u850'), v850: lerp('v850'),
         t500: lerp('t500'), t250: lerp('t250'), u250: lerp('u250'), v250: lerp('v250')
       };
+    }
+
+    // Bilinear sample on the zoom-in local grid. Lons are stored unwrapped
+    // (they may run past +/-180 across the dateline); the input lon is
+    // shifted into the same range before sampling.
+    function sampleLocalGrid(lon, lat) {
+      if (!localGrid) return null;
+      const { lats, lons, grid, stepLon, stepLat } = localGrid;
+      if (lat < lats[0] || lat > lats[lats.length - 1]) return null;
+      let x = lon;
+      while (x < lons[0]) x += 360;
+      while (x > lons[lons.length - 1]) x -= 360;
+      if (x < lons[0] || x > lons[lons.length - 1]) return null;
+
+      let r0 = 0;
+      for (let i = 0; i < lats.length - 1; i++) {
+        if (lat >= lats[i] && lat <= lats[i + 1]) { r0 = i; break; }
+      }
+      const r1 = Math.min(lats.length - 1, r0 + 1);
+      const ty = (lats[r1] === lats[r0]) ? 0 : (lat - lats[r0]) / (lats[r1] - lats[r0]);
+      const cFloat = (x - lons[0]) / stepLon;
+      const c0 = Math.min(lons.length - 1, Math.max(0, Math.floor(cFloat)));
+      const c1 = Math.min(lons.length - 1, c0 + 1);
+      const tx = Math.min(1, Math.max(0, cFloat - Math.floor(cFloat)));
+      void stepLat;
+      const p00 = grid[r0][c0], p10 = grid[r0][c1], p01 = grid[r1][c0], p11 = grid[r1][c1];
+      if (!p00 || !p10 || !p01 || !p11) return null;
+      const lerp = (k) => {
+        const a = p00[k] * (1 - tx) + p10[k] * tx;
+        const b = p01[k] * (1 - tx) + p11[k] * tx;
+        return a * (1 - ty) + b * ty;
+      };
+      return {
+        t2m: lerp('t2m'), cloud: lerp('cloud'),
+        u10: lerp('u10'), v10: lerp('v10'),
+        t850: lerp('t850'), u850: lerp('u850'), v850: lerp('v850'),
+        t500: lerp('t500'), t250: lerp('t250'), u250: lerp('u250'), v250: lerp('v250')
+      };
+    }
+
+    // Prefer the local grid when the point lies inside it, else the global one.
+    function sampleAt(lon, lat) {
+      return sampleLocalGrid(lon, lat) || sampleGrid(lon, lat);
+    }
+
+    function scheduleLocalGridFetch() {
+      clearTimeout(localTimer);
+      localTimer = setTimeout(() => { maybeFetchLocalGrid(); }, 600);
+    }
+
+    async function maybeFetchLocalGrid() {
+      if (!weatherGrid || localLoading) return;
+      const zoom = map.getZoom();
+      if (zoom < 3.5) return;
+      let bounds;
+      try { bounds = map.getBounds(); } catch (e) { return; }
+      let west = bounds.getWest(), east = bounds.getEast();
+      let south = Math.max(-80, bounds.getSouth()), north = Math.min(86, bounds.getNorth());
+      if (east < west) east += 360;
+      const spanLon = east - west, spanLat = north - south;
+      if (spanLon <= 0 || spanLat <= 0) return;
+      // Aim for ~16 x 14 sample points: finer when zoomed in, capped so one
+      // fetch stays around 200 points (3 x 90-point batches at most).
+      const stepLon = Math.round(Math.max(1, Math.min(6, spanLon / 16)) * 2) / 2;
+      const stepLat = Math.round(Math.max(1, Math.min(6, spanLat / 14)) * 2) / 2;
+      const w0 = Math.floor(west / stepLon) * stepLon - stepLon;
+      const e0 = Math.ceil(east / stepLon) * stepLon + stepLon;
+      const s0 = Math.max(-80, Math.floor(south / stepLat) * stepLat - stepLat);
+      const n0 = Math.min(86, Math.ceil(north / stepLat) * stepLat + stepLat);
+      const key = [w0, e0, s0, n0, stepLon, stepLat].join('_');
+      if (localGrid && localGrid.key === key && (Date.now() - localGrid.ts < CACHE_TTL_MS)) return;
+
+      // Reuse a cached local grid for this exact area if it is still fresh.
+      try {
+        const saved = JSON.parse(localStorage.getItem(LOCAL_CACHE_KEY));
+        if (saved && saved.key === key && (Date.now() - saved.ts < CACHE_TTL_MS)) {
+          localGrid = saved;
+          renderWeatherField();
+          return;
+        }
+      } catch (e) {}
+
+      localLoading = true;
+      const statusEl = document.getElementById('status-text');
+      const prevStatus = statusEl ? statusEl.textContent : '';
+      if (statusEl) statusEl.textContent = '正在載入局部加密雲層資料…';
+      try {
+        const lats = [];
+        for (let la = s0; la <= n0 + 0.001; la += stepLat) lats.push(Math.round(la * 100) / 100);
+        const lons = [];
+        for (let lo = w0; lo <= e0 + 0.001; lo += stepLon) lons.push(Math.round(lo * 100) / 100);
+        const points = [];
+        for (let r = 0; r < lats.length; r++) {
+          for (let c = 0; c < lons.length; c++) {
+            const wrappedLon = ((lons[c] + 180) % 360 + 360) % 360 - 180;
+            points.push({ r, c, lat: lats[r], lon: wrappedLon });
+          }
+        }
+        const chunks = [];
+        for (let i = 0; i < points.length; i += 90) chunks.push(points.slice(i, i + 90));
+        const settled = await Promise.allSettled(chunks.map((b) => fetchBatch(b)));
+        if (settled.every((r) => r.status === 'rejected')) throw settled[0].reason || new Error('Local grid fetch failed');
+        const grid = Array.from({ length: lats.length }, () => new Array(lons.length));
+        settled.forEach((result, bi) => {
+          if (result.status !== 'fulfilled') return;
+          result.value.forEach((item, i) => {
+            const { r, c } = chunks[bi][i];
+            grid[r][c] = pointFromHourly(item.hourly || {});
+          });
+        });
+        // Fill holes (failed chunk) from the global grid so there are no gaps.
+        for (let r = 0; r < lats.length; r++) {
+          for (let c = 0; c < lons.length; c++) {
+            if (!grid[r][c]) {
+              const s = sampleGrid(lons[c], lats[r]);
+              grid[r][c] = s || { t2m: 15, cloud: 0, u10: 0, v10: 0, t850: 5, u850: 0, v850: 0, t500: -20, t250: -45, u250: 0, v250: 0 };
+            }
+          }
+        }
+        localGrid = { lats, lons, grid, ts: Date.now(), key, stepLon, stepLat };
+        try { localStorage.setItem(LOCAL_CACHE_KEY, JSON.stringify(localGrid)); } catch (e) {}
+        renderWeatherField();
+        if (statusEl) statusEl.textContent = `局部加密 ${stepLon}° 網格｜點地球可探測數值`;
+      } catch (err) {
+        console.error('Local grid failed:', err);
+        if (statusEl) statusEl.textContent = prevStatus || '局部資料載入失敗，仍顯示全球網格';
+      } finally {
+        localLoading = false;
+      }
     }
 
     // =========================================================
@@ -701,12 +843,28 @@
       updateLegend();
 
       const features = [];
-      const dLat = 5;
-      const dLon = 6;
+      const zoom = map.getZoom();
+      // Zoomed in: draw only the visible area, with cells as fine as the
+      // local grid (or 2.5° x 3° from global interpolation while it loads).
+      // Zoomed out: keep the original whole-globe 5° x 6° pass.
+      let dLat = 5, dLon = 6, latMin = -75, latMax = 85, lonMin = -180, lonMax = 180;
+      if (zoom >= 3.5) {
+        if (localGrid) { dLat = localGrid.stepLat; dLon = localGrid.stepLon; }
+        else { dLat = 2.5; dLon = 3; }
+        try {
+          const b = map.getBounds();
+          latMin = Math.max(-75, Math.floor(b.getSouth() / dLat) * dLat);
+          latMax = Math.min(85, b.getNorth());
+          lonMin = b.getWest();
+          lonMax = b.getEast();
+          if (lonMax < lonMin) lonMax += 360;
+        } catch (e) {}
+      }
 
-      for (let lat = -75; lat < 85; lat += dLat) {
-        for (let lon = -180; lon < 180; lon += dLon) {
-          const s = sampleGrid(lon + dLon / 2, lat + dLat / 2);
+      for (let lat = latMin; lat < latMax; lat += dLat) {
+        for (let lon = lonMin; lon < lonMax; lon += dLon) {
+          const s = sampleAt(lon + dLon / 2, lat + dLat / 2);
+          if (!s) continue;
           let color = 'rgb(255,255,255)';
           let opacity = 0.42;
 
@@ -801,6 +959,11 @@
       ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
     });
 
+    map.on('moveend', () => {
+      renderWeatherField();
+      scheduleLocalGridFetch();
+    });
+
     function startWindAnimation() {
       if (animStarted) return;
       animStarted = true;
@@ -840,7 +1003,7 @@
             continue;
           }
 
-          const s = sampleGrid(p.lon, p.lat);
+          const s = sampleAt(p.lon, p.lat);
           let u, v;
           if (currentMode === 'vortex250') {
             u = s.u250; v = s.v250;
@@ -892,7 +1055,7 @@
     map.on('click', (e) => {
       if (!weatherGrid) return;
       const { lng, lat } = e.lngLat;
-      const s = sampleGrid(lng, lat);
+      const s = sampleAt(lng, lat);
       const spd10  = Math.round(Math.hypot(s.u10, s.v10));
       const spd250 = Math.round(Math.hypot(s.u250, s.v250));
 
@@ -943,6 +1106,7 @@
       });
       ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
       renderWeatherField();
+      scheduleLocalGridFetch();
     }
 
     document.querySelectorAll('.mode-btn').forEach(btn => {

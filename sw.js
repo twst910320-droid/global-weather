@@ -1,5 +1,5 @@
-const CACHE_NAME = 'global-weather-3d-v1.2';
-const RUNTIME_CACHE = 'global-weather-3d-runtime-v1.2';
+const CACHE_NAME = 'global-weather-3d-v1.3';
+const RUNTIME_CACHE = 'global-weather-3d-runtime-v1.3';
 const MAX_RUNTIME_ENTRIES = 200;
 const SHELL_ASSETS = [
   './',

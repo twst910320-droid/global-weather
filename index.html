@@ -207,7 +207,7 @@
     <div class="brand-card">
       <div class="brand-title">
         <img src="./icon.png" class="brand-icon" alt="Global Weather 3D" onerror="this.style.display='none'" />
-        Global Weather 3D <span class="badge">v1.5</span>
+        Global Weather 3D <span class="badge">v1.6</span>
       </div>
       <div class="status-line" id="status-text">初始化全球氣象模型...</div>
     </div>
@@ -271,8 +271,8 @@
     // =========================================================
     // 1. Constants & Global Grid Config
     // =========================================================
-    const CACHE_KEY = 'gw3d_grid_v1_5';
-    const LEGACY_CACHE_KEYS = ['gw3d_grid_v1_4', 'gw3d_grid_v1_3', 'gw3d_grid_v1_2', 'gw3d_grid_v1_1'];
+    const CACHE_KEY = 'gw3d_grid_v1_6';
+    const LEGACY_CACHE_KEYS = ['gw3d_grid_v1_5', 'gw3d_grid_v1_4', 'gw3d_grid_v1_3', 'gw3d_grid_v1_2', 'gw3d_grid_v1_1'];
     // Upgrade: keep older cached grids usable once.
     function readGridCache() {
       try { return JSON.parse(localStorage.getItem(CACHE_KEY)); } catch (e) {}
@@ -335,7 +335,7 @@
     }
 
     const GIBS_SST_DATE = getGibsDate(4);   // GHRSST L4 MUR typically lags 2-3 days; 4d is safer on weekends/holidays
-    const GIBS_CLOUD_DATE = getGibsDate(2); // VIIRS TrueColor typically lags ~1 day; 2d is safer when processing slips
+    const GIBS_CLOUD_DATE = getGibsDate(1); // NOAA-20 VIIRS TrueColor: yesterday's tiles verified live
 
     // =========================================================
     // 2. Initialize MapLibre GL JS v5 (3D Globe)
@@ -381,7 +381,7 @@
           },
           'nasa-cloud': {
             type: 'raster',
-            tiles: [`https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/VIIRS_SNPP_CorrectedReflectance_TrueColor/default/${GIBS_CLOUD_DATE}/GoogleMapsCompatible_Level9/{z}/{y}/{x}.jpg`],
+            tiles: [`https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/VIIRS_NOAA20_CorrectedReflectance_TrueColor/default/${GIBS_CLOUD_DATE}/GoogleMapsCompatible_Level9/{z}/{y}/{x}.jpg`],
             tileSize: 256,
             maxzoom: 9,
             attribution: 'NASA VIIRS'
@@ -413,6 +413,25 @@
 
     map.on('style.load', () => {
       map.setProjection({ type: 'globe' });
+
+      map.addSource('polar-caps', {
+        type: 'geojson',
+        data: {
+          type: 'FeatureCollection',
+          features: [
+            { type: 'Feature', properties: { color: '#cfe3f5' },
+              geometry: { type: 'Polygon', coordinates: [[[-180, 83], [180, 83], [180, 90], [-180, 90], [-180, 83]]] } },
+            { type: 'Feature', properties: { color: '#e6eef7' },
+              geometry: { type: 'Polygon', coordinates: [[[-180, -90], [180, -90], [180, -83], [-180, -83], [-180, -90]]] } }
+          ]
+        }
+      });
+      map.addLayer({
+        id: 'layer-polar-caps',
+        type: 'fill',
+        source: 'polar-caps',
+        paint: { 'fill-color': ['get', 'color'], 'fill-opacity': 0.92 }
+      }, 'base-labels');
 
       map.addSource('weather-field', {
         type: 'geojson',
@@ -458,6 +477,11 @@
           'line-width': ['interpolate', ['linear'], ['zoom'], 0, 0.7, 5, 1.3]
         }
       });
+
+      // NASA real-cloud imagery above the model field, below borders.
+      if (map.getLayer('layer-nasa-cloud') && map.getLayer('layer-borders-casing')) {
+        map.moveLayer('layer-nasa-cloud', 'layer-borders-casing');
+      }
 
       map.addSource('key-markers', {
         type: 'geojson',
@@ -898,14 +922,14 @@
       // bilinear field, so the globe reads as a soft gradient, not tiles.
       // Zoomed in: draw only the visible area, cells at half the local
       // grid step (or 1.25° x 1.5° from global interpolation while loading).
-      let dLat = 2.5, dLon = 3, latMin = -75, latMax = 85, lonMin = -180, lonMax = 180;
+      let dLat = 2.5, dLon = 3, latMin = -90, latMax = 90, lonMin = -180, lonMax = 180;
       if (zoom >= 3.5) {
         if (localGrid) { dLat = Math.max(0.5, localGrid.stepLat / 2); dLon = Math.max(0.5, localGrid.stepLon / 2); }
         else { dLat = 1.25; dLon = 1.5; }
         try {
           const b = map.getBounds();
-          latMin = Math.max(-75, Math.floor(b.getSouth() / dLat) * dLat);
-          latMax = Math.min(85, b.getNorth());
+          latMin = Math.max(-90, Math.floor(b.getSouth() / dLat) * dLat);
+          latMax = Math.min(90, b.getNorth());
           lonMin = b.getWest();
           lonMax = b.getEast();
           if (lonMax < lonMin) lonMax += 360;

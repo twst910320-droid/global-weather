@@ -207,7 +207,7 @@
     <div class="brand-card">
       <div class="brand-title">
         <img src="./icon.png" class="brand-icon" alt="Global Weather 3D" onerror="this.style.display='none'" />
-        Global Weather 3D <span class="badge">v1.4</span>
+        Global Weather 3D <span class="badge">v1.5</span>
       </div>
       <div class="status-line" id="status-text">初始化全球氣象模型...</div>
     </div>
@@ -244,10 +244,11 @@
     </div>
 
     <div class="toggle-row">
+      <button class="mini-toggle" id="toggle-himawari" aria-label="切換向日葵 9 號即時雲圖">🌏 向日葵即時雲圖</button>
+      <button class="mini-toggle on" id="toggle-borders" aria-label="切換國界輪廓">🗺️ 國界輪廓</button>
       <button class="mini-toggle on" id="toggle-wind">💨 風場流線</button>
       <button class="mini-toggle on" id="toggle-sst">🌊 聖嬰海溫 SST</button>
       <button class="mini-toggle" id="toggle-nasa-cloud">🛰️ NASA 實景雲圖</button>
-      <button class="mini-toggle" id="toggle-himawari" aria-label="切換向日葵 9 號即時雲圖">🌏 向日葵即時雲圖</button>
       <button class="mini-toggle on" id="toggle-markers">📍 熱區標記</button>
     </div>
 
@@ -270,8 +271,8 @@
     // =========================================================
     // 1. Constants & Global Grid Config
     // =========================================================
-    const CACHE_KEY = 'gw3d_grid_v1_4';
-    const LEGACY_CACHE_KEYS = ['gw3d_grid_v1_3', 'gw3d_grid_v1_2', 'gw3d_grid_v1_1'];
+    const CACHE_KEY = 'gw3d_grid_v1_5';
+    const LEGACY_CACHE_KEYS = ['gw3d_grid_v1_4', 'gw3d_grid_v1_3', 'gw3d_grid_v1_2', 'gw3d_grid_v1_1'];
     // Upgrade: keep older cached grids usable once.
     function readGridCache() {
       try { return JSON.parse(localStorage.getItem(CACHE_KEY)); } catch (e) {}
@@ -301,6 +302,7 @@
     let showSST = true;
     let showNasaCloud = false;
     let showMarkers = true;
+    let showBorders = true;
 
     // Himawari-9 (v1.4) via ExpTech: near-real-time satellite cloud imagery,
     // ~1 scene every 10 min, no API key. True colour is daytime-only, so at
@@ -313,6 +315,7 @@
     ];
     const HIMAWARI_ATTRIBUTION = 'JMA Himawari-9 via NOAA Open Data, ExpTech Studio (exptech.dev)';
     let showHimawari = false;
+    let himawariAutoTried = false; // auto-enable once on first clouds-mode visit
     let himawariTime = null;
     let himawariChannel = null; // 'truecolor' | '13'
     let himawariNode = HIMAWARI_NODES[0];
@@ -426,6 +429,35 @@
           'fill-antialias': false
         }
       }, 'base-labels');
+
+      // Country borders (v1.5): Natural Earth outlines above the weather
+      // field and satellite clouds, so geography stays readable.
+      // Dark casing + white line reads on both dark ocean and white cloud.
+      map.addSource('country-borders', {
+        type: 'geojson',
+        data: 'https://cdn.jsdelivr.net/gh/johan/world.geo.json@master/countries.geo.json',
+        attribution: 'Natural Earth'
+      });
+      map.addLayer({
+        id: 'layer-borders-casing',
+        type: 'line',
+        source: 'country-borders',
+        layout: { visibility: 'visible', 'line-join': 'round' },
+        paint: {
+          'line-color': 'rgba(5, 11, 20, 0.55)',
+          'line-width': ['interpolate', ['linear'], ['zoom'], 0, 1.6, 5, 2.6]
+        }
+      });
+      map.addLayer({
+        id: 'layer-borders',
+        type: 'line',
+        source: 'country-borders',
+        layout: { visibility: 'visible', 'line-join': 'round' },
+        paint: {
+          'line-color': 'rgba(255, 255, 255, 0.75)',
+          'line-width': ['interpolate', ['linear'], ['zoom'], 0, 0.7, 5, 1.3]
+        }
+      });
 
       map.addSource('key-markers', {
         type: 'geojson',
@@ -862,13 +894,14 @@
 
       const features = [];
       const zoom = map.getZoom();
-      // Zoomed in: draw only the visible area, with cells as fine as the
-      // local grid (or 2.5° x 3° from global interpolation while it loads).
-      // Zoomed out: keep the original whole-globe 5° x 6° pass.
-      let dLat = 5, dLon = 6, latMin = -75, latMax = 85, lonMin = -180, lonMax = 180;
+      // v1.5: much finer cells (was 5° x 6° flat blocks) sampled from the
+      // bilinear field, so the globe reads as a soft gradient, not tiles.
+      // Zoomed in: draw only the visible area, cells at half the local
+      // grid step (or 1.25° x 1.5° from global interpolation while loading).
+      let dLat = 2.5, dLon = 3, latMin = -75, latMax = 85, lonMin = -180, lonMax = 180;
       if (zoom >= 3.5) {
-        if (localGrid) { dLat = localGrid.stepLat; dLon = localGrid.stepLon; }
-        else { dLat = 2.5; dLon = 3; }
+        if (localGrid) { dLat = Math.max(0.5, localGrid.stepLat / 2); dLon = Math.max(0.5, localGrid.stepLon / 2); }
+        else { dLat = 1.25; dLon = 1.5; }
         try {
           const b = map.getBounds();
           latMin = Math.max(-75, Math.floor(b.getSouth() / dLat) * dLat);
@@ -888,14 +921,23 @@
 
           if (currentMode === 'warm850') {
             color = lerpColor(COLOR_STOPS.warm850, s.t850);
-            opacity = s.t850 >= 16 ? 0.52 : 0.36;
+            opacity = 0.44;
           } else if (currentMode === 'vortex250') {
             color = lerpColor(COLOR_STOPS.vortex250, s.t250);
-            opacity = s.t250 <= -45 ? 0.54 : 0.28;
+            opacity = 0.26 + Math.max(0, Math.min(1, (-10 - s.t250) / 50)) * 0.3;
           } else if (currentMode === 'clouds') {
-            if (s.cloud < 15) continue;
-            color = '#e6f2ff';
-            opacity = Math.min(0.82, (s.cloud / 100) * 0.8);
+            // No hard 15% cliff (that made the horizontal bands): alpha
+            // fades in from ~4% cloud, colour whitens with thickness, and
+            // a deterministic per-cell jitter breaks up the grid so it
+            // reads as cloud texture instead of rectangles.
+            if (s.cloud < 4) continue;
+            const thick = s.cloud / 100;
+            color = lerpColor([[0, [198, 224, 255]], [100, [255, 255, 255]]], s.cloud);
+            const hash = Math.abs(Math.sin(lat * 12.9898 + lon * 78.233) * 43758.5453) % 1;
+            opacity = Math.min(0.85, Math.pow(thick, 1.25) * 0.78 * (0.8 + 0.4 * hash));
+            // Satellite imagery on top should dominate; model cloud only
+            // faintly fills outside the Himawari disc.
+            if (showHimawari) opacity *= 0.3;
           } else {
             color = lerpColor(COLOR_STOPS.surface, s.t2m);
             opacity = 0.42;
@@ -1149,7 +1191,8 @@
         });
         // Above the model cloud/temperature field, below markers and labels,
         // so real clouds replace the model blocks but markers stay visible.
-        const beforeId = map.getLayer('key-markers-circle') ? 'key-markers-circle' : 'base-labels';
+        const beforeId = map.getLayer('layer-borders-casing') ? 'layer-borders-casing'
+          : (map.getLayer('key-markers-circle') ? 'key-markers-circle' : 'base-labels');
         map.addLayer({
           id: 'layer-himawari',
           type: 'raster',
@@ -1163,6 +1206,7 @@
         });
         const label = channel === 'truecolor' ? '向日葵真彩色' : '向日葵紅外線';
         if (statusEl) statusEl.textContent = `${label} ${sceneTime}（台北）｜點地球可探測數值`;
+        renderWeatherField();
       } catch (err) {
         console.error('Himawari failed:', err);
         showHimawari = false;
@@ -1238,8 +1282,29 @@
         btn.classList.toggle('active', btn.dataset.mode === mode);
       });
       ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+      // Cloud mode should show real clouds by default: turn Himawari on
+      // the first time (only once, so a manual off stays off).
+      if (mode === 'clouds' && !showHimawari && !himawariAutoTried) {
+        himawariAutoTried = true;
+        setHimawari(true);
+      }
       renderWeatherField();
       scheduleLocalGridFetch();
+    }
+
+    function setHimawari(on) {
+      showHimawari = on;
+      document.getElementById('toggle-himawari').classList.toggle('on', showHimawari);
+      if (showHimawari) {
+        loadHimawari();
+        startHimawariRefresh();
+      } else {
+        stopHimawariRefresh();
+        if (map.getLayer('layer-himawari')) {
+          map.setLayoutProperty('layer-himawari', 'visibility', 'none');
+        }
+        renderWeatherField();
+      }
     }
 
     document.querySelectorAll('.mode-btn').forEach(btn => {
@@ -1277,24 +1342,25 @@
       map.setLayoutProperty('layer-nasa-cloud', 'visibility', showNasaCloud ? 'visible' : 'none');
     });
 
-    document.getElementById('toggle-himawari').addEventListener('click', (e) => {
-      showHimawari = !showHimawari;
-      e.currentTarget.classList.toggle('on', showHimawari);
-      if (showHimawari) {
-        loadHimawari();
-        startHimawariRefresh();
-      } else {
-        stopHimawariRefresh();
-        if (map.getLayer('layer-himawari')) {
-          map.setLayoutProperty('layer-himawari', 'visibility', 'none');
-        }
-      }
+    document.getElementById('toggle-himawari').addEventListener('click', () => {
+      himawariAutoTried = true; // manual choice wins over auto-enable
+      setHimawari(!showHimawari);
     });
 
     document.getElementById('toggle-markers').addEventListener('click', (e) => {
       showMarkers = !showMarkers;
       e.currentTarget.classList.toggle('on', showMarkers);
       map.setLayoutProperty('key-markers-circle', 'visibility', showMarkers ? 'visible' : 'none');
+    });
+
+    document.getElementById('toggle-borders').addEventListener('click', (e) => {
+      showBorders = !showBorders;
+      e.currentTarget.classList.toggle('on', showBorders);
+      for (const id of ['layer-borders', 'layer-borders-casing']) {
+        if (map.getLayer(id)) {
+          map.setLayoutProperty(id, 'visibility', showBorders ? 'visible' : 'none');
+        }
+      }
     });
 
     document.getElementById('btn-basemap').addEventListener('click', (e) => {
